@@ -1,4 +1,4 @@
-import { anchorOf, type KeywordRow, type KeywordSelect } from "./keywords";
+import { anchorOf, codePointLength, keywordLevel, type KeywordRow, type KeywordSelect } from "./keywords";
 
 export interface KeywordTable {
   kind: "map";
@@ -29,6 +29,8 @@ export interface RowDeltaOp {
 
 export interface ChunkedKeywordTable {
   kind: "chunked";
+  /** Old 64-chunk format (rollback-compatible) or the new 512-chunk hot format. */
+  store: "row" | "hot";
   gen: number;
   rowCount: number;
   chunkCount: number;
@@ -155,6 +157,48 @@ export interface KeywordMatchRows {
  * match the message. Exact, destar and wildcard checks are repeated later by
  * matchKeyword; this only removes rows that cannot win.
  */
+/**
+ * The exact-message fast path shared by matchingRows. The caller must have
+ * loaded the chunk for anchorOf(message) when the store is chunked.
+ */
+export function exactMatchRow(
+  table: KeywordStore,
+  message: string,
+  query: KeywordSelect,
+): KeywordRow | null {
+  if (message === "" || query.allReply) return null;
+  if (table.kind === "map") {
+    for (const index of lists(table.byKeyword, message)) {
+      const row = table.rows[index];
+      if (row != null && rowPasses(row, query)) return row;
+    }
+    return null;
+  }
+  if (table.kind === "stored") {
+    for (const index of keywordIndexes(table, message)) {
+      const row = readStoredRow(table, index);
+      if (rowPasses(row, query)) return row;
+    }
+    return null;
+  }
+  if (table.kind === "chunked") {
+    for (const index of baseKeywordIndexes(table, message)) {
+      const row = baseReadRow(table, index);
+      if (rowPasses(row, query)) return row;
+    }
+    return null;
+  }
+  const indexes = [
+    ...baseKeywordIndexes(table.base, message),
+    ...appendedIndexes(table, (row) => row.keyword === message),
+  ].sort((left, right) => left - right);
+  for (const index of indexes) {
+    const row = readOverlayRow(table, index);
+    if (row !== null && rowPasses(row, query)) return row;
+  }
+  return null;
+}
+
 export function matchingRows(
   table: KeywordStore,
   message: string,
@@ -926,6 +970,12 @@ interface ChunkSlot {
 export interface ChunkEncodeJob {
   source: KeywordStore;
   phase: "scan" | "alloc" | "fill" | "sort" | "done";
+  chunkCount: number;
+  scopeHashes: Map<string, number[]>;
+  /** null collects every scope; a set collects only those ids. */
+  scopeFilter: Set<string> | null;
+  match: boolean;
+  matchBytes: Array<Uint8Array | null>;
   cursor: number;
   total: number;
   chunks: ChunkSlot[];
@@ -939,13 +989,26 @@ export interface ChunkEncodeJob {
   rowBytes: number;
 }
 
-export function startChunkEncodeJob(source: KeywordStore): ChunkEncodeJob {
+export function startChunkEncodeJob(
+  source: KeywordStore,
+  chunkCount: number = KEYWORD_CHUNK_COUNT,
+  match = false,
+  scopeFilter: Set<string> | null = null,
+): ChunkEncodeJob {
+  if (chunkCount < 1 || (chunkCount & (chunkCount - 1)) !== 0) {
+    throw new TypeError("keyword chunk count must be a power of two");
+  }
   return {
     source,
     phase: "scan",
+    chunkCount,
+    scopeHashes: new Map(),
+    scopeFilter,
+    match,
+    matchBytes: match ? Array.from({ length: chunkCount }, () => null) : [],
     cursor: 0,
     total: storeSize(source),
-    chunks: Array.from({ length: KEYWORD_CHUNK_COUNT }, () => ({
+    chunks: Array.from({ length: chunkCount }, () => ({
       rows: [],
       ordinals: [],
       groups: new Map(),
@@ -959,7 +1022,7 @@ export function startChunkEncodeJob(source: KeywordStore): ChunkEncodeJob {
       fillAt: 0,
       keywords: null,
     })),
-    bytes: Array.from({ length: KEYWORD_CHUNK_COUNT }, () => null),
+    bytes: Array.from({ length: chunkCount }, () => null),
     anchors: [],
     lengths: [],
     anchorSeen: new Set(),
@@ -980,11 +1043,13 @@ export function stepChunkEncodeJob(job: ChunkEncodeJob, budgetMs: number): boole
 }
 
 function scanChunkRows(job: ChunkEncodeJob, start: number, budgetMs: number): void {
-  while (job.cursor < job.total && performance.now() - start < budgetMs) {
+  let steps = 0;
+  while (job.cursor < job.total && steps < 4096 && performance.now() - start < budgetMs) {
+    steps += 1;
     const row = rowAt(job.source, job.cursor);
     job.cursor += 1;
     if (row === null) continue;
-    const slot = job.chunks[keywordChunk(row.anchor)];
+    const slot = job.chunks[keywordChunk(row.anchor, job.chunkCount)];
     if (slot === undefined) throw new Error("keyword chunk index was out of range");
     if (slot.rows.length >= CHUNK_LOCAL_MASK) throw new Error("keyword chunk was too large");
     const local = slot.rows.length;
@@ -1001,6 +1066,13 @@ function scanChunkRows(job: ChunkEncodeJob, start: number, budgetMs: number): vo
     } else {
       job.hasEmptyAnchor = true;
     }
+    const scope = row.id ?? "";
+    if (job.scopeFilter === null || job.scopeFilter.has(scope)) {
+      const hashes = job.scopeHashes.get(scope);
+      const hash = hashText(row.anchor);
+      if (hashes === undefined) job.scopeHashes.set(scope, [hash]);
+      else hashes.push(hash);
+    }
   }
   if (job.cursor < job.total) return;
   job.anchors = [...job.anchorSeen];
@@ -1012,7 +1084,9 @@ function scanChunkRows(job: ChunkEncodeJob, start: number, budgetMs: number): vo
 }
 
 function allocChunks(job: ChunkEncodeJob, start: number, budgetMs: number): void {
-  while (job.cursor < KEYWORD_CHUNK_COUNT && performance.now() - start < budgetMs) {
+  let steps = 0;
+  while (job.cursor < job.chunkCount && steps < 64 && performance.now() - start < budgetMs) {
+    steps += 1;
     const slot = job.chunks[job.cursor];
     job.cursor += 1;
     if (slot === undefined || slot.rows.length === 0) continue;
@@ -1035,13 +1109,15 @@ function allocChunks(job: ChunkEncodeJob, start: number, budgetMs: number): void
     slot.units = new Uint16Array(bytes.buffer, slot.rowStart + rowBytes, slot.chars);
     slot.keywords = new Array(slot.rows.length);
   }
-  if (job.cursor < KEYWORD_CHUNK_COUNT) return;
+  if (job.cursor < job.chunkCount) return;
   job.cursor = 0;
   job.phase = "fill";
 }
 
 function fillChunks(job: ChunkEncodeJob, start: number, budgetMs: number): void {
-  while (job.cursor < KEYWORD_CHUNK_COUNT && performance.now() - start < budgetMs) {
+  let steps = 0;
+  while (job.cursor < job.chunkCount && steps < 32 && performance.now() - start < budgetMs) {
+    steps += 1;
     const slot = job.chunks[job.cursor];
     if (slot === undefined || slot.rows.length === 0) {
       job.cursor += 1;
@@ -1074,13 +1150,16 @@ function fillChunks(job: ChunkEncodeJob, start: number, budgetMs: number): void 
     if (slot.fillAt < slot.rows.length) return;
     job.cursor += 1;
   }
-  if (job.cursor < KEYWORD_CHUNK_COUNT) return;
+  if (job.cursor < job.chunkCount) return;
   job.cursor = 0;
   job.phase = "sort";
 }
 
 function sortChunks(job: ChunkEncodeJob, start: number, budgetMs: number): void {
-  while (job.cursor < KEYWORD_CHUNK_COUNT && performance.now() - start < budgetMs) {
+  const cap = job.chunkCount >= 256 ? 32 : 4;
+  let steps = 0;
+  while (job.cursor < job.chunkCount && steps < cap && performance.now() - start < budgetMs) {
+    steps += 1;
     const index = job.cursor;
     const slot = job.chunks[index];
     job.cursor += 1;
@@ -1118,6 +1197,9 @@ function sortChunks(job: ChunkEncodeJob, start: number, budgetMs: number): void 
       view.setUint32(keywordStart + at * 8, item.hash, true);
       view.setUint32(keywordStart + at * 8 + 4, item.index, true);
     }
+    if (job.match) {
+      job.matchBytes[index] = encodeMatchBucket(slot.rows, slot.ordinals, index);
+    }
     job.bytes[index] = slot.bytes;
     job.rowBytes += slot.bytes.byteLength;
     slot.rows = [];
@@ -1125,7 +1207,7 @@ function sortChunks(job: ChunkEncodeJob, start: number, budgetMs: number): void 
     slot.keywords = null;
     slot.units = null;
   }
-  if (job.cursor < KEYWORD_CHUNK_COUNT) return;
+  if (job.cursor < job.chunkCount) return;
   job.phase = "done";
 }
 
@@ -1276,4 +1358,113 @@ function cmpText(left: string, right: string): number {
     if (diff !== 0) return diff;
   }
   return left.length - right.length;
+}
+
+export interface MatchRow {
+  packed: number;
+  ordinal: number;
+  key: string;
+  keyword: string;
+  flags: number;
+  level: number;
+}
+
+export function matchKeyHash(id: string | null, keyword: string): { lo: number; hi: number } {
+  let lo = 0x811c9dc5;
+  let hi = 0x9e3779b9;
+  const text = id ?? "";
+  for (let i = 0; i < text.length; i += 1) {
+    lo = Math.imul(lo ^ text.charCodeAt(i), 0x01000193) >>> 0;
+    hi = Math.imul(hi ^ text.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  lo = Math.imul(lo ^ 0, 0x01000193) >>> 0;
+  hi = Math.imul(hi ^ 0, 0x85ebca6b) >>> 0;
+  for (let i = 0; i < keyword.length; i += 1) {
+    lo = Math.imul(lo ^ keyword.charCodeAt(i), 0x01000193) >>> 0;
+    hi = Math.imul(hi ^ keyword.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  return { lo, hi };
+}
+
+export function matchKeyString(lo: number, hi: number): string {
+  return `${lo}:${hi}`;
+}
+
+const MATCH_VERSION = 1;
+const MATCH_HEADER = 16;
+const MATCH_ENTRY = 24;
+export const MATCH_FLAG_AT = 1;
+export const MATCH_FLAG_URL = 2;
+export const MATCH_FLAG_SHORT = 4;
+
+function encodeMatchBucket(
+  rows: readonly KeywordRow[],
+  ordinals: readonly number[],
+  chunkId: number,
+): Uint8Array {
+  let chars = 0;
+  for (const row of rows) chars += row.keyword.length;
+  const bytes = new Uint8Array(MATCH_HEADER + rows.length * MATCH_ENTRY + chars * 2);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, MATCH_VERSION, true);
+  view.setUint32(4, rows.length, true);
+  view.setUint32(8, chars, true);
+  const units = new Uint16Array(bytes.buffer, MATCH_HEADER + rows.length * MATCH_ENTRY, chars);
+  let at = 0;
+  for (let local = 0; local < rows.length; local += 1) {
+    const row = rows[local] as KeywordRow;
+    const entry = MATCH_HEADER + local * MATCH_ENTRY;
+    const key = matchKeyHash(row.id, row.keyword);
+    view.setUint32(entry, (chunkId << 20) | local, true);
+    view.setUint32(entry + 4, ordinals[local] ?? local, true);
+    view.setUint32(entry + 8, key.lo, true);
+    view.setUint32(entry + 12, key.hi, true);
+    view.setUint16(entry + 16, at, true);
+    view.setUint16(entry + 18, row.keyword.length, true);
+    let flags = 0;
+    const reply = row.reply;
+    if (reply.startsWith("@")) flags |= MATCH_FLAG_AT;
+    if (reply.includes("https:")) flags |= MATCH_FLAG_URL;
+    if (reply.length <= 2 && codePointLength(reply) <= 1) flags |= MATCH_FLAG_SHORT;
+    view.setUint8(entry + 20, flags);
+    view.setInt16(entry + 22, keywordLevel(row.keyword), true);
+    at = writeUnits(units, at, row.keyword);
+  }
+  return bytes;
+}
+
+export function decodeMatchBucket(bytes: Uint8Array): MatchRow[] {
+  if (bytes.byteLength < MATCH_HEADER) throw new TypeError("match bucket was short");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== MATCH_VERSION) throw new TypeError("match bucket version");
+  const count = view.getUint32(4, true);
+  const chars = view.getUint32(8, true);
+  const unitsAt = MATCH_HEADER + count * MATCH_ENTRY;
+  if (unitsAt + chars * 2 > bytes.byteLength) throw new TypeError("match bucket was truncated");
+  const units = new Uint16Array(bytes.buffer, bytes.byteOffset + unitsAt, chars);
+  const rows: MatchRow[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const entry = MATCH_HEADER + i * MATCH_ENTRY;
+    rows.push({
+      packed: view.getUint32(entry, true),
+      ordinal: view.getUint32(entry + 4, true),
+      key: matchKeyString(view.getUint32(entry + 8, true), view.getUint32(entry + 12, true)),
+      keyword: sliceText(units, view.getUint16(entry + 16, true), view.getUint16(entry + 18, true)),
+      flags: view.getUint8(entry + 20),
+      level: view.getInt16(entry + 22, true),
+    });
+  }
+  return rows;
+}
+
+export function emptyMatchBucket(): Uint8Array {
+  const bytes = new Uint8Array(MATCH_HEADER);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, MATCH_VERSION, true);
+  return bytes;
+}
+
+export function chunkRow(chunk: StoredKeywordTable, local: number): KeywordRow {
+  if (local < 0 || local >= chunk.rowCount) throw new TypeError("match row was out of range");
+  return readStoredRow(chunk, local);
 }

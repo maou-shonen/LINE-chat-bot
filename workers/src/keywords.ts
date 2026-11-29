@@ -225,7 +225,7 @@ export function matchKeyword(
   return rng.choice(winners);
 }
 
-function withoutDoubleStarEquals(keyword: string, message: string): boolean {
+export function withoutDoubleStarEquals(keyword: string, message: string): boolean {
   let at = 0;
   for (let i = 0; i < keyword.length;) {
     if (keyword.charCodeAt(i) === 42 && keyword.charCodeAt(i + 1) === 42) {
@@ -291,7 +291,7 @@ function drawCount(message: string): number {
   return count;
 }
 
-function keywordLevel(keyword: string): number {
+export function keywordLevel(keyword: string): number {
   let pairs = 0;
   for (let i = 0; i < keyword.length - 1; i += 1) {
     if (keyword.charCodeAt(i) === 42 && keyword.charCodeAt(i + 1) === 42) {
@@ -305,25 +305,26 @@ function keywordLevel(keyword: string): number {
     - (keyword.endsWith("**") ? 2 : 0);
 }
 
-function wildcardMatch(keyword: string, message: string): boolean {
+export function wildcardMatch(keyword: string, message: string): boolean {
   if (keyword.indexOf("**") === -1) {
     if (keyword === "") return true;
-    if (message.indexOf(keyword) === -1) return false;
-    return message[0] === keyword[0] && message[message.length - 1] === keyword[keyword.length - 1];
+    // Pins first: indexOf on a long message is the expensive part.
+    if (message[0] !== keyword[0]) return false;
+    if (message[message.length - 1] !== keyword[keyword.length - 1]) return false;
+    return message.indexOf(keyword) !== -1;
   }
   const pieces = keyword.split("**");
   const first = pieces[0] ?? "";
   const last = pieces[pieces.length - 1] ?? "";
+  // The pins are loop-invariant; checking them once is equivalent.
+  if (first !== "" && message[0] !== keyword[0]) return false;
+  if (last !== "" && message[message.length - 1] !== keyword[keyword.length - 1]) return false;
   let kn = -1;
   for (const piece of pieces) {
-    if (piece !== "") {
-      const found = message.indexOf(piece);
-      if (found > kn) kn = found;
-      else return false;
-    }
-    // Python rechecks the pin on every piece, including empty ones.
-    if (first !== "" && message[0] !== keyword[0]) return false;
-    if (last !== "" && message[message.length - 1] !== keyword[keyword.length - 1]) return false;
+    if (piece === "") continue;
+    const found = message.indexOf(piece);
+    if (found > kn) kn = found;
+    else return false;
   }
   return true;
 }

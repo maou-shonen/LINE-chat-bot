@@ -34,6 +34,7 @@ it("measures option C against real blobs", async () => {
 
   await fresh(stub);
   await putKeywordBlobs(stub, keywordFiles);
+  const hotBuild = await buildHot(stub);
   await spyGets(stub);
   const coldWall = performance.now();
   const cold = await stub.measureColdRequest(query("&".repeat(20)), 3);
@@ -148,6 +149,7 @@ it("measures option C against real blobs", async () => {
       follow: { ms: round(follow.ms), rows: followRows },
       trigger: { ms: round(trigger.ms), rows: triggerRows },
       totals: { files: index.stats.files, bytes: index.stats.totalBytes },
+      hotBuild,
     })}`,
   );
 });
@@ -206,6 +208,17 @@ function dm(userId: string, message: string) {
 
 function groupText(groupId: string, userId: string, message: string) {
   return { kind: "text", text: message, source: { type: "group", groupId, userId } };
+}
+
+async function buildHot(stub: DurableObjectStub<BotState>): Promise<{ steps: number; ms: number }> {
+  return await runInDurableObject(stub, async (instance: BotState) => {
+    const started = performance.now();
+    for (let step = 0; step < 4000; step += 1) {
+      const result = await instance.compactKeywordCache();
+      if (result.done) return { steps: step + 1, ms: Math.round(performance.now() - started) };
+    }
+    throw new Error("hot build did not finish");
+  });
 }
 
 async function fresh(stub: DurableObjectStub<BotState>): Promise<void> {

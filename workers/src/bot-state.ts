@@ -31,8 +31,9 @@ import {
   type KeywordWriteMeasure,
   type KeywordWriteSample,
 } from "./repository";
+import type { KeywordMatchRows } from "./keyword-rows";
 import type { SchemaSnapshot } from "./schema";
-import type { KeywordSelect, KeywordSelectResult } from "./keywords";
+import type { KeywordRow, KeywordSelect, KeywordSelectResult } from "./keywords";
 import {
   parseSettingsKey,
   parseSettingsPatch,
@@ -196,6 +197,14 @@ export class BotState extends DurableObject<Env> {
     return this.repo.selectKeywordReplies(query);
   }
 
+  async keywordMatches(query: KeywordSelect): Promise<KeywordMatchRows> {
+    return this.repo.keywordMatches(query);
+  }
+
+  async keywordRows(query: KeywordSelect): Promise<KeywordRow[]> {
+    return this.repo.keywordRows(query);
+  }
+
   async measureKeywordSelect(query: KeywordSelect, rounds: number): Promise<KeywordMeasure> {
     return this.repo.measureKeywordSelect(query, rounds);
   }
@@ -246,12 +255,7 @@ export class BotState extends DurableObject<Env> {
     phases.end("compact");
     phases.count("moreCold", moreCold ? 1 : 0);
     phases.count("compactDone", step.done ? 1 : 0);
-    phases.start("prefetch");
-    const prefetch = await this.repo.prefetchChunks();
-    phases.end("prefetch");
-    phases.count("prefetchChunks", prefetch.chunks);
-    phases.count("prefetchBytes", prefetch.bytes);
-    if (moreCold || !step.done || prefetch.more) await this.ctx.storage.setAlarm(Date.now() + 10);
+    if (moreCold || !step.done) await this.ctx.storage.setAlarm(Date.now() + 10);
     phases.flush("alarm");
   }
 
