@@ -28,6 +28,10 @@ try {
     for (const file of files) await uploadBlob(file);
     return files.length;
   });
+  // The first cold request starts the alarm-driven hot store build; give the
+  // alarms time to finish so the measured rounds see the steady-state cache.
+  await callback(dm("Ubench-measure-user", NO_MATCH));
+  await sleep(15000);
   const max = {};
   for (const [kind, file] of Object.entries(pickMax())) {
     if (file === null) continue;

@@ -75,7 +75,9 @@ export function stepAhoBuild(build: AhoBuild, budgetMs: number): boolean {
 
 function insertAnchors(build: AhoBuild, start: number, budgetMs: number): void {
   const { kids, own, edge, anchors } = build;
-  while (build.at < anchors.length && performance.now() - start < budgetMs) {
+  let units = 0;
+  while (build.at < anchors.length && units < 4096 && performance.now() - start < budgetMs) {
+    units += 1;
     const anchor = anchors[build.at] ?? "";
     build.at += 1;
     if (anchor === "") continue;
@@ -106,7 +108,9 @@ function insertAnchors(build: AhoBuild, start: number, budgetMs: number): void {
 
 function linkFails(build: AhoBuild, start: number, budgetMs: number): void {
   const { kids, edge, fail, queue } = build;
-  while (build.head < queue.length && performance.now() - start < budgetMs) {
+  let units = 0;
+  while (build.head < queue.length && units < 8192 && performance.now() - start < budgetMs) {
+    units += 1;
     const state = queue[build.head] ?? 0;
     build.head += 1;
     for (const code of kids[state] ?? []) {
@@ -125,7 +129,9 @@ function linkFails(build: AhoBuild, start: number, budgetMs: number): void {
 
 function linkOutputs(build: AhoBuild, start: number, budgetMs: number): void {
   const { own, fail, queue, outHead, lens, outNext } = build;
-  while (build.head < queue.length && performance.now() - start < budgetMs) {
+  let units = 0;
+  while (build.head < queue.length && units < 8192 && performance.now() - start < budgetMs) {
+    units += 1;
     const state = queue[build.head] ?? 0;
     build.head += 1;
     const length = own[state] ?? 0;
@@ -153,7 +159,9 @@ function linkOutputs(build: AhoBuild, start: number, budgetMs: number): void {
 function packMachine(build: AhoBuild, start: number, budgetMs: number): void {
   const { kids, edge, off, chars, next } = build;
   const count = kids.length;
-  while (build.head < count && performance.now() - start < budgetMs) {
+  let units = 0;
+  while (build.head < count && units < 2048 && performance.now() - start < budgetMs) {
+    units += 1;
     const state = build.head;
     build.head += 1;
     const list = kids[state] ?? [];

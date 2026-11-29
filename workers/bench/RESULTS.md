@@ -418,3 +418,34 @@ npm run bench
 ```
 
 結果只印列數、位元組和時間，不印訊息、名稱、關鍵字或 id。
+
+# Option C v6：移除 prefetch、512 分桶冷讀（2026-11-30）
+
+完整設計、相容性與推算見 `workers/REPORT.md`。這一節只留量測與重跑方式。
+
+- 冷讀不再讀 1,292,596 B 的 automaton；改讀 `keyword-anchors-<gen>-0`（164,528 B：排序 hash + 2^19-bit filter），命中才讀 512 分桶的 `keyword-hot-*` / `keyword-match-*`，scoped probe 先用 `keyword-scope-<id>` 過濾 hits。
+- `alarm()` 不再 prefetch；只做 hydration/compaction。首次上線會用 616–713 個 alarm 建置新結構，期間走舊 aho/64 塊。
+- compaction 每步同時有時間與單位上限；合成 50,929 列的 641 步中 p95 1 ms、max 3 ms。
+
+| 項目 | c5b6f74 | v6 |
+| --- | --- | --- |
+| 冷短 wall（本機、3 次重啟） | 12.1–15.3 ms | 11.8–12.6 ms |
+| 冷短 process CPU | 110–130 ms | 10–20 ms |
+| 暖短 process CPU | 30–60 ms | 0–10 ms |
+| 冷短 RSS | +18.5–20.5 MB | +4.5–5.0 MB |
+| 冷 5000 字 wall | 12.7–16.2 ms | 42.6–44.1 ms |
+| 暖 5000 字 wall | 7.2–7.6 ms | 12.4–13.2 ms |
+| 冷啟動 keyword get | 2（meta + 1.29 MB aho） | 2（meta + 164 KB hash） |
+| 冷短 keyword request（miniflare） | 0–1 ms | 0 ms |
+| 首次建置 | — | 616 步 / 1.0 s（miniflare） |
+
+重跑：
+
+```bash
+cd workers
+npm run bench
+C_BLOB_DIR=/tmp/c-blob-build-final npm run bench:c
+C_BLOB_DIR=/tmp/c-blob-build-final npm run bench:local
+```
+
+`bench:local` 在第一次 cold 請求後等 15 s，讓 alarm 建置新結構；ABBA 對照用 `git worktree add /tmp/c-old c5b6f74` 的另一份 worktree 跑同一支 `bench/c-local.mjs`。

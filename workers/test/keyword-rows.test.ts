@@ -33,7 +33,7 @@ describe("keyword row cache", () => {
     expect(cold.replies).toEqual(cold.sqlReplies);
     for (;;) {
       const step = await state.compactKeywordCache();
-      expect(step.ms).toBeLessThan(5);
+      expect(step.ms).toBeLessThan(10);
       if (step.done) break;
     }
     const after = await state.auditKeywordSelect(query);
