@@ -182,6 +182,7 @@ export function exactMatchRow(
     return null;
   }
   if (table.kind === "chunked") {
+    if (!anchorChunkLoaded(table, message)) return null;
     for (const index of baseKeywordIndexes(table, message)) {
       const row = baseReadRow(table, index);
       if (rowPasses(row, query)) return row;
@@ -189,7 +190,7 @@ export function exactMatchRow(
     return null;
   }
   const indexes = [
-    ...baseKeywordIndexes(table.base, message),
+    ...(anchorChunkLoaded(table.base, message) ? baseKeywordIndexes(table.base, message) : []),
     ...appendedIndexes(table, (row) => row.keyword === message),
   ].sort((left, right) => left - right);
   for (const index of indexes) {
@@ -250,7 +251,7 @@ function matchingChunked(
   query: KeywordSelect,
   hits: readonly string[],
 ): KeywordMatchRows {
-  if (message !== "" && !query.allReply) {
+  if (message !== "" && !query.allReply && anchorChunkLoaded(table, message)) {
     for (const index of baseKeywordIndexes(table, message)) {
       const row = baseReadRow(table, index);
       if (!rowPasses(row, query)) continue;
@@ -264,10 +265,15 @@ function matchingChunked(
   let candidates = 0;
   const rows: KeywordRow[] = [];
   for (const index of found) {
-    if (query.scopeId !== null && !baseIdIs(table, index, query.scopeId)) continue;
+    const packed = table.rowIndex.get(index);
+    if (packed === undefined) throw new Error("keyword chunk was not loaded");
+    const chunk = table.loaded.get(packed >>> CHUNK_LOCAL_SHIFT);
+    if (chunk === undefined) throw new Error("keyword chunk was not loaded");
+    const local = packed & CHUNK_LOCAL_MASK;
+    if (query.scopeId !== null && !storedIdIs(chunk, local, query.scopeId)) continue;
     candidates += 1;
-    if (!baseMayMatch(table, index, message)) continue;
-    rows.push(readMatchChunkedRow(table, index));
+    if (!storedMayMatch(chunk, local, message)) continue;
+    rows.push(readMatchStoredRow(chunk, local));
   }
   return { rows, candidates };
 }
@@ -341,14 +347,14 @@ function storedMayMatch(table: StoredKeywordTable, index: number, message: strin
   return wildcardMatchUnits(table.units, off, len, message);
 }
 
-function hasDoubleStar(units: Uint16Array, off: number, len: number): boolean {
+export function hasDoubleStar(units: Uint16Array, off: number, len: number): boolean {
   for (let i = 0; i < len - 1; i += 1) {
     if (units[off + i] === 42 && units[off + i + 1] === 42) return true;
   }
   return false;
 }
 
-function withoutDoubleStarEqualsUnits(
+export function withoutDoubleStarEqualsUnits(
   units: Uint16Array,
   off: number,
   len: number,
@@ -367,39 +373,36 @@ function withoutDoubleStarEqualsUnits(
   return at === message.length;
 }
 
-function wildcardMatchUnits(
+export function wildcardMatchUnits(
   units: Uint16Array,
   off: number,
   len: number,
   message: string,
 ): boolean {
+  if (len === 0) return true;
   const firstStar = findDoubleStar(units, off, off + len);
   if (firstStar === -1) {
-    if (len === 0) return true;
+    if (message.charCodeAt(0) !== (units[off] ?? 0)) return false;
+    if (message.charCodeAt(message.length - 1) !== (units[off + len - 1] ?? 0)) return false;
     const keyword = sliceText(units, off, len);
-    if (message.indexOf(keyword) === -1) return false;
-    return message[0] === keyword[0] && message[message.length - 1] === keyword[keyword.length - 1];
+    return message.indexOf(keyword) !== -1;
   }
-  const first = firstStar;
+  // Pins are loop-invariant; check them before slicing any piece.
+  if (firstStar > off && message.charCodeAt(0) !== (units[off] ?? 0)) return false;
   const lastStar = findLastDoubleStar(units, off, off + len);
-  const last = lastStar === -1 ? off + len : lastStar + 2;
-  const firstText = sliceText(units, off, first - off);
-  const lastText = sliceText(units, last, off + len - last);
+  if (lastStar !== -1 && lastStar + 2 < off + len) {
+    if (message.charCodeAt(message.length - 1) !== (units[off + len - 1] ?? 0)) return false;
+  }
   let kn = -1;
   let start = off;
   for (;;) {
     const end = findDoubleStar(units, start, off + len);
     const stop = end === -1 ? off + len : end;
-    const piece = sliceText(units, start, stop - start);
-    if (piece !== "") {
+    if (stop > start) {
+      const piece = sliceText(units, start, stop - start);
       const found = message.indexOf(piece);
       if (found > kn) kn = found;
       else return false;
-    }
-    // The original rechecks the pins for every piece, including empty ones.
-    if (firstText !== "" && message[0] !== String.fromCharCode(units[off] ?? 0)) return false;
-    if (lastText !== "" && message[message.length - 1] !== String.fromCharCode(units[off + len - 1] ?? 0)) {
-      return false;
     }
     if (end === -1) break;
     start = end + 2;
@@ -779,7 +782,7 @@ function chunkedRows(
   query: KeywordSelect,
   hits: readonly string[],
 ): KeywordRow[] {
-  if (message !== "" && !query.allReply) {
+  if (message !== "" && !query.allReply && anchorChunkLoaded(table, message)) {
     for (const index of baseKeywordIndexes(table, message)) {
       const row = baseReadRow(table, index);
       if (!rowPasses(row, query)) continue;
@@ -853,6 +856,18 @@ function baseKeywordIndexes(base: BaseKeywordTable, keyword: string): number[] {
   const chunk = base.loaded.get(keywordChunk(anchor, base.chunkCount));
   if (chunk === undefined) throw new Error("keyword chunk was not loaded");
   return keywordIndexes(chunk, keyword).map((local) => chunkRowOrdinal(chunk, local));
+}
+
+/**
+ * The exact-message fast path needs the chunk for anchorOf(message). Callers
+ * skip that chunk when the anchor is not a known anchor, so the branch must
+ * not run without it.
+ */
+export function anchorChunkLoaded(base: BaseKeywordTable, message: string): boolean {
+  if (base.kind === "stored") return true;
+  const anchor = anchorOf(message);
+  if (anchor === "" && !base.emptyAnchor) return false;
+  return base.loaded.has(keywordChunk(anchor, base.chunkCount));
 }
 
 function idBucket(table: KeywordTable, id: string): Map<string, number> {
@@ -1251,7 +1266,7 @@ function overlayRows(
 ): KeywordRow[] {
   if (message !== "" && !query.allReply) {
     const indexes = [
-      ...baseKeywordIndexes(table.base, message),
+      ...(anchorChunkLoaded(table.base, message) ? baseKeywordIndexes(table.base, message) : []),
       ...appendedIndexes(table, (row) => row.keyword === message),
     ].sort((left, right) => left - right);
     for (const index of indexes) {
@@ -1328,7 +1343,7 @@ function sliceText(units: Uint16Array, at: number, length: number): string {
   return text;
 }
 
-function sameText(units: Uint16Array, at: number, length: number, text: string): boolean {
+export function sameText(units: Uint16Array, at: number, length: number, text: string): boolean {
   if (text.length !== length) return false;
   for (let i = 0; i < length; i += 1) {
     if (units[at + i] !== text.charCodeAt(i)) return false;
@@ -1360,11 +1375,20 @@ function cmpText(left: string, right: string): number {
   return left.length - right.length;
 }
 
-export interface MatchRow {
+export interface MatchBucket {
+  view: DataView;
+  units: Uint16Array;
+  count: number;
+}
+
+/** Primitive view of one bucket entry; callers reuse one object per scan. */
+export interface MatchEntry {
   packed: number;
   ordinal: number;
-  key: string;
-  keyword: string;
+  lo: number;
+  hi: number;
+  off: number;
+  len: number;
   flags: number;
   level: number;
 }
@@ -1433,7 +1457,7 @@ function encodeMatchBucket(
   return bytes;
 }
 
-export function decodeMatchBucket(bytes: Uint8Array): MatchRow[] {
+export function decodeMatchBucket(bytes: Uint8Array): MatchBucket {
   if (bytes.byteLength < MATCH_HEADER) throw new TypeError("match bucket was short");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint32(0, true) !== MATCH_VERSION) throw new TypeError("match bucket version");
@@ -1441,20 +1465,25 @@ export function decodeMatchBucket(bytes: Uint8Array): MatchRow[] {
   const chars = view.getUint32(8, true);
   const unitsAt = MATCH_HEADER + count * MATCH_ENTRY;
   if (unitsAt + chars * 2 > bytes.byteLength) throw new TypeError("match bucket was truncated");
-  const units = new Uint16Array(bytes.buffer, bytes.byteOffset + unitsAt, chars);
-  const rows: MatchRow[] = [];
-  for (let i = 0; i < count; i += 1) {
-    const entry = MATCH_HEADER + i * MATCH_ENTRY;
-    rows.push({
-      packed: view.getUint32(entry, true),
-      ordinal: view.getUint32(entry + 4, true),
-      key: matchKeyString(view.getUint32(entry + 8, true), view.getUint32(entry + 12, true)),
-      keyword: sliceText(units, view.getUint16(entry + 16, true), view.getUint16(entry + 18, true)),
-      flags: view.getUint8(entry + 20),
-      level: view.getInt16(entry + 22, true),
-    });
-  }
-  return rows;
+  return {
+    view,
+    units: new Uint16Array(bytes.buffer, bytes.byteOffset + unitsAt, chars),
+    count,
+  };
+}
+
+/** Read entry fields without materializing the keyword string. */
+export function readMatchEntry(bucket: MatchBucket, index: number, out: MatchEntry): void {
+  const entry = MATCH_HEADER + index * MATCH_ENTRY;
+  const view = bucket.view;
+  out.packed = view.getUint32(entry, true);
+  out.ordinal = view.getUint32(entry + 4, true);
+  out.lo = view.getUint32(entry + 8, true);
+  out.hi = view.getUint32(entry + 12, true);
+  out.off = view.getUint16(entry + 16, true);
+  out.len = view.getUint16(entry + 18, true);
+  out.flags = view.getUint8(entry + 20);
+  out.level = view.getInt16(entry + 22, true);
 }
 
 export function emptyMatchBucket(): Uint8Array {
