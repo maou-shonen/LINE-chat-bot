@@ -119,20 +119,48 @@ describe("cold all-reply match index", () => {
     expect(audit.sqlReplies).toEqual(["z-new"]);
   });
 
-  it("uses the match index instead of loading every hit chunk", async () => {
+  it("uses hit groups for few hits", async () => {
     const seen: string[][] = [];
-    await runInDurableObject(stub, (_instance, state) => {
-      const get = state.storage.get.bind(state.storage);
-      state.storage.get = (async (key: string | string[]) => {
-        seen.push(Array.isArray(key) ? [...key] : [key]);
-        return (get as (key: string | string[]) => Promise<unknown>)(key);
-      }) as typeof state.storage.get;
-    });
-    const q = query("zzz共同zzz");
-    const matched = await stub.keywordMatches(q);
+    await spy(stub, seen);
+    const matched = await stub.keywordMatches(query("zzz共同zzz"));
+    expect(matched.rows.length).toBeGreaterThan(0);
+    const flat = seen.flat();
+    expect(flat.some((key) => key.startsWith("keyword-match-"))).toBe(false);
+    expect(flat.filter((key) => key.startsWith("keyword-hot-")).length).toBeGreaterThan(0);
+  });
+
+  it("uses the match index for many hits and loads only the winner chunk", async () => {
+    const chars = Array.from({ length: 70 }, (_, i) => String.fromCharCode(0x4e00 + i));
+    const rows = [
+      ...chars.map((text, i) => ({ id: "m", author: "U", keyword: text, reply: `r${i}` })),
+      { id: "m", author: "U", keyword: "甲乙", reply: "ab" },
+      { id: "m", author: "U", keyword: "乙丙", reply: "bc" },
+      { id: "m", author: "U", keyword: "甲乙丙", reply: "abc" },
+    ];
+    await stub.putKeywords(rows);
+    await finish(stub);
+    await stub.measureColdRequest({
+      ...query("&&&&"),
+      allReply: false,
+      rng: [{ op: "choice", index: 0 }],
+    }, 1);
+    const seen: string[][] = [];
+    await spy(stub, seen);
+    const message = `甲乙丙${chars.join("")}`;
+    const matched = await stub.keywordMatches(query(message));
     expect(matched.rows.length).toBeGreaterThan(0);
     const flat = seen.flat();
     expect(flat.some((key) => key.startsWith("keyword-match-"))).toBe(true);
     expect(flat.filter((key) => key.startsWith("keyword-hot-"))).toHaveLength(1);
   });
 });
+
+async function spy(stub: DurableObjectStub<BotState>, seen: string[][]): Promise<void> {
+  await runInDurableObject(stub, (_instance, state) => {
+    const get = state.storage.get.bind(state.storage);
+    state.storage.get = (async (key: string | string[]) => {
+      seen.push(Array.isArray(key) ? [...key] : [key]);
+      return (get as (key: string | string[]) => Promise<unknown>)(key);
+    }) as typeof state.storage.get;
+  });
+}

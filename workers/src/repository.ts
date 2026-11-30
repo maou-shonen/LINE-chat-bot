@@ -43,6 +43,7 @@ import {
 } from "./keywords";
 import { BLOB_CHUNK_BYTES, KEYWORD_CACHE_META_KEY, KEYWORD_CACHE_VERSION, ahoChunkKey, rowChunkKey } from "./blob-store";
 import {
+  anchorChunkLoaded,
   applyOverlayOp,
   applyRowDelta,
   chunkRow,
@@ -57,25 +58,32 @@ import {
   KEYWORD_CHUNK_COUNT,
   keywordChunk,
   matchKeyHash,
+  matchKeyString,
   MATCH_FLAG_AT,
   MATCH_FLAG_SHORT,
   MATCH_FLAG_URL,
   listKeywordTexts,
   matchingRows,
+  readMatchEntry,
   registerChunk,
   rowsForHits,
   snapshotRows,
+  sameText,
+  hasDoubleStar,
   startChunkEncodeJob,
   stepChunkEncodeJob,
   upsertKeywordRow,
   visitKeywordRows,
   type ChunkEncodeJob,
   type ChunkedKeywordTable,
-  type MatchRow,
+  type MatchBucket,
+  type MatchEntry,
   type KeywordMatchRows,
   type KeywordStore,
   type KeywordTable,
   type RowDeltaOp,
+  wildcardMatchUnits,
+  withoutDoubleStarEqualsUnits,
 } from "./keyword-rows";
 
 const EXPORT_SQL: Record<ExportTable, { from: string; columns: string }> = {
@@ -109,6 +117,14 @@ const MAINTENANCE_DELAY_MS = 50;
 const HOT_MAINTENANCE_DELAY_MS = 1000;
 const SCOPE_META_KEY = "keyword-scope-meta";
 const SCOPE_META_VERSION = 1;
+/**
+ * allReply probes below this many hits walk the hit anchor groups instead of
+ * the whole match buckets. The row path is far cheaper in first-run CPU: the
+ * match scan visits every row in each hit bucket, while the row path visits
+ * only rows whose anchor occurs in the message. Above the limit the match
+ * buckets keep the cold read bounded in bytes.
+ */
+const ALL_REPLY_ROW_HITS = 64;
 
 export interface BotRepository {
   migrate(): Promise<void>;
@@ -488,7 +504,7 @@ export class SqliteBotRepository implements BotRepository {
     const hits = probeHits(cache, message);
     phases.end("probe");
     phases.count("hits", hits.length);
-    if (query.scopeId === null && query.allReply) {
+    if (query.scopeId === null && query.allReply && hits.length > ALL_REPLY_ROW_HITS) {
       phases.start("matchIndex");
       const fast = await this.matchAllReply(cache, message, hits, query, phases);
       phases.end("matchIndex");
@@ -499,8 +515,10 @@ export class SqliteBotRepository implements BotRepository {
       }
     }
     phases.start("exact");
-    if (message !== "" && !query.allReply) {
-      await this.ensureChunksForAnchors(cache.table, [anchorOf(message)], phases);
+    const exactAnchor = anchorOf(message);
+    if (message !== "" && !query.allReply && hits.includes(exactAnchor)) {
+      // The anchor index already answered whether this chunk can hold an
+      // exact keyword; loading it for a miss was a cold-path chunk read.
       const exact = exactMatchRow(cache.table, message, query);
       if (exact !== null) {
         phases.end("exact");
@@ -513,12 +531,12 @@ export class SqliteBotRepository implements BotRepository {
     let activeHits: readonly string[] = hits;
     const scopeSet = await this.loadScopeSet(cache, query, phases);
     if (scopeSet !== null) {
-      activeHits = hits.filter((anchor) => cache.pending.has(anchor) || scopeSet.has(hashText(anchor)));
+      activeHits = hits.filter((anchor) => cache.pending.has(anchor) || containsSorted(scopeSet, hashText(anchor)));
       phases.count("hitsFiltered", hits.length - activeHits.length);
     }
     phases.end("scope");
     phases.start("chunks");
-    await this.ensureChunksForQuery(cache.table, message, activeHits, query.allReply, phases);
+    await this.ensureChunksForAnchors(cache.table, activeHits, phases);
     phases.end("chunks");
     phases.start("rows");
     const result = matchingRows(cache.table, message, query, activeHits);
@@ -681,7 +699,7 @@ export class SqliteBotRepository implements BotRepository {
     const message = normalizeKeywordMessage(query.message, query.stripName);
     const cache = await this.readyCache(false);
     const hits = message === "" ? [] : probeHits(cache, message);
-    if (message !== "") await this.ensureChunksForQuery(cache.table, message, hits, query.allReply);
+    if (message !== "") await this.ensureChunksForAnchors(cache.table, hits);
     const memory = message === "" ? [] : rowsForHits(cache.table, message, query, hits);
     const sql = message === "" ? [] : rowsForSelect(this.storage.sql, message, query, hits);
     return {
@@ -699,7 +717,7 @@ export class SqliteBotRepository implements BotRepository {
     phases: PhaseTimer = NO_PHASES,
   ): Promise<KeywordRow[]> {
     const cache = await this.readyCache(false);
-    await this.ensureChunksForQuery(cache.table, message, hits, query.allReply, phases);
+    await this.ensureChunksForAnchors(cache.table, hits, phases);
     this.rowsRead = 0;
     const rows = rowsForHits(cache.table, message, query, hits);
     phases.count("candidates", rows.length);
@@ -871,7 +889,10 @@ export class SqliteBotRepository implements BotRepository {
       };
     }
     const deltaByKey = new Map<string, DeltaMatch>();
-    for (const op of delta) deltaByKey.set(deltaKey(op), { op, ordinal: null });
+    for (const op of delta) {
+      const key = matchKeyHash(op.id, op.keyword);
+      deltaByKey.set(matchKeyString(key.lo, key.hi), { op, ordinal: null, lo: key.lo, hi: key.hi });
+    }
     this.probeCache = {
       machine,
       index,
@@ -922,18 +943,6 @@ export class SqliteBotRepository implements BotRepository {
     if (base.kind === "chunked") await this.ensureChunks(base, anchors, phases);
   }
 
-  private async ensureChunksForQuery(
-    table: KeywordStore,
-    message: string,
-    hits: readonly string[],
-    allReply = false,
-    phases: PhaseTimer = NO_PHASES,
-  ): Promise<void> {
-    const anchors = [...hits];
-    if (message !== "" && !allReply) anchors.push(anchorOf(message));
-    await this.ensureChunksForAnchors(table, anchors, phases);
-  }
-
   private async matchAllReply(
     cache: ProbeCache,
     message: string,
@@ -953,34 +962,48 @@ export class SqliteBotRepository implements BotRepository {
     const exact: Candidate[] = [];
     let best = -99;
     let winners: Candidate[] = [];
-    const consider = (candidate: Candidate): void => {
-      if (candidate.keyword === message) {
-        exact.push(candidate);
-        return;
+    let deltaByLo: Map<number, DeltaMatch[]> | null = null;
+    if (delta.size > 0) {
+      deltaByLo = new Map();
+      for (const item of delta.values()) {
+        const list = deltaByLo.get(item.lo);
+        if (list === undefined) deltaByLo.set(item.lo, [item]);
+        else list.push(item);
       }
-      if (candidate.level > best) {
-        best = candidate.level;
-        winners = [candidate];
-      } else if (candidate.level === best) {
-        winners.push(candidate);
-      }
+    }
+    const entry: MatchEntry = {
+      packed: 0, ordinal: 0, lo: 0, hi: 0, off: 0, len: 0, flags: 0, level: 0,
     };
-    for (const rows of buckets.values()) {
-      for (const row of rows) {
-        const replaced = delta.get(row.key);
-        if (replaced !== undefined) {
-          if (replaced.ordinal === null) replaced.ordinal = row.ordinal;
+    for (const bucket of buckets.values()) {
+      for (let i = 0; i < bucket.count; i += 1) {
+        readMatchEntry(bucket, i, entry);
+        if (deltaByLo !== null) {
+          const replaced = findDeltaOp(deltaByLo, entry.lo, entry.hi);
+          if (replaced !== undefined) {
+            if (replaced.ordinal === null) replaced.ordinal = entry.ordinal;
+            continue;
+          }
+        }
+        if ((entry.flags & MATCH_FLAG_AT) !== 0) continue;
+        if (query.excludeUrl && (entry.flags & MATCH_FLAG_URL) !== 0) continue;
+        const units = bucket.units;
+        if (
+          sameText(units, entry.off, entry.len, message)
+          || (hasDoubleStar(units, entry.off, entry.len)
+            && withoutDoubleStarEqualsUnits(units, entry.off, entry.len, message))
+        ) {
+          exact.push({ ordinal: entry.ordinal, level: entry.level, packed: entry.packed });
           continue;
         }
-        if ((row.flags & MATCH_FLAG_AT) !== 0) continue;
-        if (query.excludeUrl && (row.flags & MATCH_FLAG_URL) !== 0) continue;
-        if (isExactKeyword(row.keyword, message)) {
-          exact.push({ ordinal: row.ordinal, level: row.level, keyword: row.keyword, base: row });
-          continue;
+        if ((entry.flags & MATCH_FLAG_SHORT) !== 0) continue;
+        if (!wildcardMatchUnits(units, entry.off, entry.len, message)) continue;
+        const candidate: Candidate = { ordinal: entry.ordinal, level: entry.level, packed: entry.packed };
+        if (candidate.level > best) {
+          best = candidate.level;
+          winners = [candidate];
+        } else if (candidate.level === best) {
+          winners.push(candidate);
         }
-        if ((row.flags & MATCH_FLAG_SHORT) !== 0) continue;
-        if (!wildcardMatch(row.keyword, message)) continue;
-        consider({ ordinal: row.ordinal, level: row.level, keyword: row.keyword, base: row });
       }
     }
     let appendAt = 0;
@@ -994,7 +1017,6 @@ export class SqliteBotRepository implements BotRepository {
       const candidate: Candidate = {
         ordinal,
         level: keywordLevel(entry.op.keyword),
-        keyword: entry.op.keyword,
         row: {
           id: entry.op.id === "" ? null : entry.op.id,
           keyword: entry.op.keyword,
@@ -1009,12 +1031,17 @@ export class SqliteBotRepository implements BotRepository {
       }
       if (reply.length <= 2 && codePointLength(reply) <= 1) continue;
       if (!wildcardMatch(entry.op.keyword, message)) continue;
-      consider(candidate);
+      if (candidate.level > best) {
+        best = candidate.level;
+        winners = [candidate];
+      } else if (candidate.level === best) {
+        winners.push(candidate);
+      }
     }
     const chosen = exact.length > 0 ? exact : winners;
     if (chosen.length === 0) return [];
     chosen.sort((left, right) => left.ordinal - right.ordinal);
-    const chunkIds = [...new Set(chosen.flatMap((item) => item.base === undefined ? [] : [item.base.packed >>> 20]))];
+    const chunkIds = [...new Set(chosen.flatMap((item) => item.packed === undefined ? [] : [item.packed >>> 20]))];
     phases.start("matchRows");
     if (chunkIds.length > 0) await this.loadChunks(base, chunkIds, phases);
     const rows: KeywordRow[] = [];
@@ -1023,9 +1050,9 @@ export class SqliteBotRepository implements BotRepository {
         rows.push(item.row);
         continue;
       }
-      const baseRow = item.base as MatchRow;
-      const local = baseRow.packed & ((1 << 20) - 1);
-      const chunk = base.loaded.get(baseRow.packed >>> 20);
+      const packed = item.packed as number;
+      const local = packed & ((1 << 20) - 1);
+      const chunk = base.loaded.get(packed >>> 20);
       if (chunk === undefined) throw new Error("match chunk was not loaded");
       rows.push(chunkRow(chunk, local));
     }
@@ -1038,7 +1065,7 @@ export class SqliteBotRepository implements BotRepository {
     base: ChunkedKeywordTable,
     ids: readonly number[],
     phases: PhaseTimer,
-  ): Promise<Map<number, MatchRow[]>> {
+  ): Promise<Map<number, MatchBucket>> {
     const missing = ids.filter((id) => !cache.matchBuckets.has(id));
     for (let start = 0; start < missing.length; start += 128) {
       const batch = missing.slice(start, start + 128);
@@ -1055,8 +1082,11 @@ export class SqliteBotRepository implements BotRepository {
         cache.matchBuckets.set(batch[i] as number, decodeMatchBucket(raw));
       }
     }
-    const out = new Map<number, MatchRow[]>();
-    for (const id of ids) out.set(id, cache.matchBuckets.get(id) ?? []);
+    const out = new Map<number, MatchBucket>();
+    for (const id of ids) {
+      const bucket = cache.matchBuckets.get(id);
+      if (bucket !== undefined) out.set(id, bucket);
+    }
     return out;
   }
 
@@ -1064,23 +1094,23 @@ export class SqliteBotRepository implements BotRepository {
     cache: ProbeCache,
     query: KeywordSelect,
     phases: PhaseTimer,
-  ): Promise<Set<number> | null> {
+  ): Promise<Uint32Array | null> {
     if (query.scopeId === null || query.allReply || cache.scope === null) return null;
     const cached = cache.scopeSets.get(query.scopeId);
     if (cached !== undefined) return cached;
     phases.start("scopeGet");
     const bytes = asBytes(await this.storage.get(scopeKey(query.scopeId)));
     phases.end("scopeGet");
-    const set = new Set<number>();
+    let hashes: Uint32Array<ArrayBufferLike> = new Uint32Array(0);
     if (bytes !== null) {
       if (bytes.byteOffset % 4 !== 0 || bytes.byteLength % 4 !== 0) {
         throw new TypeError("scope index was misaligned");
       }
-      const hashes = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
-      for (let i = 0; i < hashes.length; i += 1) set.add(hashes[i] as number);
+      // Compaction writes these sorted; search the view instead of building a Set.
+      hashes = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
     }
-    cache.scopeSets.set(query.scopeId, set);
-    return set;
+    cache.scopeSets.set(query.scopeId, hashes);
+    return hashes;
   }
 
   private async noteScopeAnchors(entries: Iterable<{ id: string | null; anchor: string }>): Promise<void> {
@@ -1093,27 +1123,25 @@ export class SqliteBotRepository implements BotRepository {
     }
     for (const [scope, hashes] of byScope) {
       const current = asBytes(await this.storage.get(scopeKey(scope)));
-      const set = new Set<number>();
+      let stored: Uint32Array<ArrayBufferLike> = new Uint32Array(0);
       if (current !== null) {
         if (current.byteOffset % 4 !== 0 || current.byteLength % 4 !== 0) {
           throw new TypeError("scope index was misaligned");
         }
-        const stored = new Uint32Array(current.buffer, current.byteOffset, current.byteLength / 4);
-        for (let i = 0; i < stored.length; i += 1) set.add(stored[i] as number);
+        stored = new Uint32Array(current.buffer, current.byteOffset, current.byteLength / 4);
       }
       let changed = false;
       for (const hash of hashes) {
-        if (!set.has(hash)) {
-          set.add(hash);
-          changed = true;
-        }
+        if (!containsSorted(stored, hash)) changed = true;
       }
       if (changed) {
-        const encoded = Uint32Array.from(set);
-        encoded.sort();
-        await this.storage.put(scopeKey(scope), encoded.buffer);
+        const merged = new Set<number>(stored);
+        for (const hash of hashes) merged.add(hash);
+        stored = Uint32Array.from(merged);
+        stored.sort();
+        await this.storage.put(scopeKey(scope), stored.buffer);
       }
-      this.probeCache?.scopeSets.set(scope, set);
+      this.probeCache?.scopeSets.set(scope, stored);
     }
   }
 
@@ -1513,15 +1541,22 @@ export class SqliteBotRepository implements BotRepository {
   private async readDeltaOpsFrom(value: unknown, phases?: PhaseTimer): Promise<RowDeltaOp[]> {
     const count = metaChunkCount(value);
     phases?.count("deltaChunks", count);
+    if (count === 0) return [];
     const ops: RowDeltaOp[] = [];
-    for (let i = 0; i < count; i += 1) {
+    // One multi-get; the old loop made up to 32 sequential storage requests.
+    for (let start = 0; start < count; start += 128) {
+      const keys: string[] = [];
+      for (let i = start; i < Math.min(count, start + 128); i += 1) keys.push(deltaChunkKey(i));
       phases?.start("deltaChunkGet");
-      const chunk = await this.storage.get(deltaChunkKey(i));
+      const values = await this.storage.get(keys);
       phases?.end("deltaChunkGet");
-      if (!Array.isArray(chunk)) continue;
-      for (const item of chunk) {
-        if (!isDeltaOp(item)) continue;
-        ops.push(item);
+      for (const key of keys) {
+        const chunk = values.get(key);
+        if (!Array.isArray(chunk)) continue;
+        for (const item of chunk) {
+          if (!isDeltaOp(item)) continue;
+          ops.push(item);
+        }
       }
     }
     return ops;
@@ -1998,8 +2033,8 @@ interface ProbeCache {
   meta: KeywordMeta | null;
   hot: HotMeta | null;
   scope: ScopeMeta | null;
-  scopeSets: Map<string, Set<number>>;
-  matchBuckets: Map<number, MatchRow[]>;
+  scopeSets: Map<string, Uint32Array>;
+  matchBuckets: Map<number, MatchBucket>;
   hotBase: ChunkedKeywordTable | null;
   deltaByKey: Map<string, DeltaMatch>;
   deltaLive: boolean;
@@ -2013,14 +2048,22 @@ interface ProbeCache {
 interface DeltaMatch {
   op: RowDeltaOp;
   ordinal: number | null;
+  lo: number;
+  hi: number;
 }
 
 interface Candidate {
   ordinal: number;
   level: number;
-  keyword: string;
-  base?: MatchRow;
+  packed?: number;
   row?: KeywordRow;
+}
+
+function findDeltaOp(index: Map<number, DeltaMatch[]>, lo: number, hi: number): DeltaMatch | undefined {
+  const list = index.get(lo);
+  if (list === undefined) return undefined;
+  for (const item of list) if (item.hi === hi) return item;
+  return undefined;
 }
 
 function* scopeEntries(job: CompactJob): Generator<readonly [string, number[]]> {
@@ -2032,11 +2075,6 @@ function* scopeEntries(job: CompactJob): Generator<readonly [string, number[]]> 
 
 function isExactKeyword(keyword: string, message: string): boolean {
   return keyword === message || (keyword.includes("**") && withoutDoubleStarEquals(keyword, message));
-}
-
-function deltaKey(op: RowDeltaOp): string {
-  const { lo, hi } = matchKeyHash(op.id, op.keyword);
-  return `${lo}:${hi}`;
 }
 
 interface ColdCache {
@@ -2264,6 +2302,17 @@ function parseScopeMeta(value: unknown): ScopeMeta | null {
     scopes: record.scopes as number,
     bytes: record.bytes as number,
   };
+}
+
+function containsSorted(sorted: Uint32Array, value: number): boolean {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if ((sorted[mid] as number) < value) low = mid + 1;
+    else high = mid;
+  }
+  return low < sorted.length && sorted[low] === value;
 }
 
 function deltaChunkKey(index: number): string {
