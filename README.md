@@ -9,7 +9,7 @@ uv run uvicorn main:app --host 0.0.0.0 --port 8000
 # docker: docker build -t line-chat-bot . && docker run --rm -v ./data:/data --env-file .env line-chat-bot
 # 遷移舊庫: docker run --rm --no-healthcheck -v /path/to/dump:/in:ro -v ./data:/data line-chat-bot \
 #   python -m app.migrate --from-dump /in/<dump>.sql.gz --to /data/line.db [--parity-sample 200]
-# NAS 見 deploy/nas/compose.yml（stack: /volume2/docker/stacks/line-chat-bot）
+# NAS 見 deploy/nas/compose.yml 與 update.sh（stack: /volume2/docker/stacks/line-chat-bot，merge 進 master 後約 10 分鐘內自動上線）
 ```
 
 
