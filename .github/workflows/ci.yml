@@ -64,3 +64,25 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Trigger Arcane webhooks
+        if: github.ref == 'refs/heads/master'
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          ARCANE_UPDATE_WEBHOOK_URL: ${{ secrets.ARCANE_UPDATE_WEBHOOK_URL }}
+          ARCANE_SYNC_WEBHOOK_URL: ${{ secrets.ARCANE_SYNC_WEBHOOK_URL }}
+        run: |
+          if [ -z "$CF_ACCESS_CLIENT_ID" ] || [ -z "$CF_ACCESS_CLIENT_SECRET" ]; then
+            echo "::notice::Cloudflare Access secrets not set; skipping Arcane webhooks"
+            exit 0
+          fi
+          for url in "$ARCANE_UPDATE_WEBHOOK_URL" "$ARCANE_SYNC_WEBHOOK_URL"; do
+            [ -n "$url" ] || continue
+            curl -fsS --max-time 20 --retry 2 -X POST \
+              -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+              -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
+              "$url" >/dev/null \
+              && echo "Arcane webhook triggered" \
+              || echo "::warning::Arcane webhook call failed; scheduled sync/auto-update remains the fallback"
+          done
