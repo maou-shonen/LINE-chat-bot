@@ -1,22 +1,25 @@
 # NAS stack: /volume2/docker/stacks/line-chat-bot
 # Ingress: cloudflared reaches this service at http://line-chat-bot:8000.
 # Setup: chmod 600 .env; mkdir data && chown 1026:100 data
-# One-shot migrate BEFORE cutover (needs ~300 MiB; the migrate service
-# below has no mem_limit so the 256m of the server never applies to it):
-#   docker compose --profile migrate run --rm -v /path/to/dump:/in:ro migrate \
-#     python -m app.migrate --from-dump /in/<file> --to /data/line.db [--parity-sample 200]
+# One-shot migrate BEFORE cutover (~3+ min on the real dump):
+#   docker compose run --rm -v /path/to/dump:/in:ro migrate \
+#     python -m app.migrate --from-dump /in/<file> --to /data/line.db
 # Health: container HEALTHCHECK probes /ping (see Dockerfile);
 # the migrate helper disables it (no server is running there).
 
 services:
   line-chat-bot:
     container_name: line-chat-bot
-    # Pin to sha-<short> or digest for prod.
-    image: &bot-image ghcr.io/maou-shonen/line-chat-bot:migrate
+    # Deployed by Arcane Git Sync (this repo, deploy/nas/compose.yml, single-file mode)
+    # to /volume2/docker/stacks/line-chat-bot + Arcane auto-update (label below).
+    # Rollback: pin to ghcr.io/maou-shonen/line-chat-bot@sha256:65371c56b7912b7844722a36f8f2276a7bef49214359b7adce0c9aeb8f02a5c6 (sha-1aa0b2b).
+    image: &bot-image ghcr.io/maou-shonen/line-chat-bot:latest
     user: "1026:100"
     env_file: .env
     restart: unless-stopped
     stop_grace_period: 30s
+    labels:
+      com.getarcaneapp.arcane.updater: "true"
     environment:
       TZ: Asia/Taipei
     volumes:
