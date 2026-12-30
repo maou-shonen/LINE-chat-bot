@@ -269,6 +269,29 @@ def test_group_user_scans_follow_join_order(store):
     session.close()
 
 
+def test_ranking_lists_top_ten_in_any_join_order(store):
+    session = store.session()
+
+    class Ctx:
+        bots = {}
+
+    for gid, talks in (("G1", range(12, 0, -1)), ("G2", range(1, 13))):
+        for n in talks:
+            user = User(f"{gid}U{n}")
+            user.name = f"M{n}"
+            member = GroupUser(gid, user.id)
+            member._count = json.dumps({"對話": n})
+            session.add_all([user, member])
+            session.commit()
+        reply = EventText(
+            Ctx(), session, group_id=gid, user_id=f"{gid}U1",
+            bot_id=None, message="回憶=排名").logs()
+        assert reply == "\n\n".join(
+            f"第{place}名 {n} 分！\nM{n} "
+            for place, n in enumerate(range(12, 2, -1), 1))
+    session.close()
+
+
 def test_user_settings_unique_with_nulls_and_sleep(store):
     session = store.session()
     UserSettings.update(session, "G1", None, {"全回應": True})
