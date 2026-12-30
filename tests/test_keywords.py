@@ -238,6 +238,37 @@ def test_group_user_handler_queries_use_index(store):
     session.close()
 
 
+def test_group_user_scans_follow_join_order(store):
+    session = store.session()
+    for uid, name in (("U3", "小明"), ("U2", "小明"), ("U1", "小華")):
+        user = User(uid)
+        user.name = name
+        member = GroupUser("G1", uid)
+        images = int(uid[1])
+        member._count = json.dumps({"對話": 10 - images, "圖片": images})
+        session.add_all([user, member])
+        session.commit()
+
+    class Ctx:
+        bots = {}
+
+    def recall(message):
+        reply = EventText(
+            Ctx(), session, group_id="G1", user_id="U1",
+            bot_id=None, message=message).logs()
+        session.commit()
+        return reply
+
+    ranking = recall("回憶=排名")
+    assert [line.split()[0] for line in ranking.split("\n")
+            if line.startswith("小")] == ["小明", "小明", "小華"]
+    assert "有 3 次圖片" in recall("回憶=小明")
+
+    assert recall("回憶=清除=小明") == "小明...是誰?"
+    assert {row.uid for row in session.query(GroupUser)} == {"U1", "U2"}
+    session.close()
+
+
 def test_user_settings_unique_with_nulls_and_sleep(store):
     session = store.session()
     UserSettings.update(session, "G1", None, {"全回應": True})
