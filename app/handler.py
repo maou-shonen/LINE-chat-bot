@@ -589,7 +589,8 @@ class EventText:
 
         elif self.key in ["rank", "排名", "排行"]:
             rank = []
-            for row in GroupUser._in_group(self.session, self.group.id):
+            for row in GroupUser._in_group(
+                    self.session, self.group.id).order_by(GroupUser._id):
                 if row.uid is None:
                     continue
                 user = self.session.get(User, row.uid)
@@ -660,7 +661,8 @@ class EventText:
                 return "好好好！愛醬就當作大家什麼都沒說過吧！"
             else:
                 users = {}
-                for row in GroupUser._in_group(self.session, self.group.id):
+                for row in GroupUser._in_group(
+                        self.session, self.group.id).order_by(GroupUser._id):
                     if row.uid is None:
                         continue
                     user = self.session.get(User, row.uid)
@@ -686,7 +688,8 @@ class EventText:
         elif self.key:
             users = {}
             self.key = self.key.strip("@ \n")
-            for row in GroupUser._in_group(self.session, self.group.id):
+            for row in GroupUser._in_group(
+                    self.session, self.group.id).order_by(GroupUser._id):
                 if row.uid is None:
                     continue
                 user = self.session.get(User, row.uid)
