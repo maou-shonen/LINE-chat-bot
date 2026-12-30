@@ -597,15 +597,8 @@ class EventText:
                 if user is None:
                     continue
                 row._json()
-                score = _score(row)
-                for u in rank[:10]:
-                    if score > u["score"]:
-                        rank.insert(rank.index(u), {"user": user,
-                                                   "score": score})
-                        break
-                else:
-                    if len(rank) < 3:
-                        rank.append({"user": user, "score": score})
+                rank.append({"user": user, "score": _score(row)})
+            rank.sort(key=lambda u: u["score"], reverse=True)
 
             if len(rank) < 3:
                 return "群組說話的不足3人\n(沒有權限等同不存在)"
