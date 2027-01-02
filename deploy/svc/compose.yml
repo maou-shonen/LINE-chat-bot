@@ -1,5 +1,5 @@
-# NAS stack: /volume2/docker/stacks/line-chat-bot
-# Ingress: cloudflared reaches this service at http://line-chat-bot:8000.
+# shonen-svc stack: ~/stacks/line-chat-bot (moved from the NAS 2027-01-03).
+# Ingress: cloudflared on the NAS reaches this service over tailscale at http://100.70.35.62:8000 (linebot.maou.app).
 # Setup: chmod 600 .env; mkdir data && chown 1026:100 data
 # One-shot migrate BEFORE cutover (~3+ min on the real dump):
 #   docker compose run --rm -v /path/to/dump:/in:ro migrate \
@@ -10,8 +10,8 @@
 services:
   line-chat-bot:
     container_name: line-chat-bot
-    # Deployed by Arcane Git Sync (this repo, deploy/nas/compose.yml, single-file mode)
-    # to /volume2/docker/stacks/line-chat-bot + Arcane auto-update (label below).
+    # Deployed by Arcane Git Sync (this repo, deploy/svc/compose.yml, single-file mode)
+    # to ~/stacks/line-chat-bot on shonen-svc + Arcane auto-update (label below).
     # Rollback: pin to ghcr.io/maou-shonen/line-chat-bot@sha256:65371c56b7912b7844722a36f8f2276a7bef49214359b7adce0c9aeb8f02a5c6 (sha-1aa0b2b).
     image: &bot-image ghcr.io/maou-shonen/line-chat-bot:latest
     user: "1026:100"
@@ -30,8 +30,10 @@ services:
         max-size: 10m
         max-file: "3"
     mem_limit: 256m
+    ports:
+      - 8000:8000 # cloudflared origin via tailscale; not bound to 100.x (boot order)
     networks:
-      - public
+      - homelab
   migrate:
     image: *bot-image
     profiles: ["migrate"]
@@ -42,5 +44,5 @@ services:
       disable: true
     network_mode: none
 networks:
-  public:
+  homelab:
     external: true
